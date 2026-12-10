@@ -71,9 +71,32 @@ const CONFIG_SCHEMA = "ti4-deck-editor-config";
 const CONFIG_VERSION = 1;
 const STORAGE_KEY = "ti4_deck_editor_config_v1";
 
+/* Decks currently assigned to a slot. Exclusions only ever exist for these:
+   the bot applies an exclusion list by deck *type*, so a leftover list for a
+   deck that is no longer slotted would strip cards from whatever deck of that
+   type the game actually uses. */
+function slottedDeckAliases() {
+  return new Set(SLOTS.map(s => state.slots[s.key]).filter(Boolean));
+}
+
+/* Drops exclusions for decks no longer in any slot. Returns the number of
+   card exclusions removed. */
+function pruneOrphanExclusions() {
+  const slotted = slottedDeckAliases();
+  let dropped = 0;
+  Object.keys(state.exclusions).forEach(alias => {
+    if (slotted.has(alias)) return;
+    dropped += state.exclusions[alias].size;
+    delete state.exclusions[alias];
+  });
+  return dropped;
+}
+
 function serializeConfig() {
+  const slotted = slottedDeckAliases();
   const exclusions = {};
   Object.entries(state.exclusions).forEach(([deckAlias, set]) => {
+    if (!slotted.has(deckAlias)) return; // belt-and-braces: never export orphans
     if (set && set.size) exclusions[deckAlias] = [...set];
   });
   return {
@@ -100,11 +123,16 @@ function applyConfig(data) {
     }
   });
   state.exclusions = {};
+  const slotted = slottedDeckAliases();
   Object.entries(data.exclusions || {}).forEach(([deckAlias, ids]) => {
     if (!Array.isArray(ids) || !ids.length) return;
     const deck = DECKS_DATA[deckAlias];
     if (!deck) {
       addIssue(`Saved exclusions referenced deck "${deckAlias}", which no longer exists — those exclusions were dropped.`);
+      return;
+    }
+    if (!slotted.has(deckAlias)) {
+      addIssue(`Dropped ${ids.length} saved exclusion${ids.length !== 1 ? "s" : ""} for "${deck.name}" — that deck isn't in any slot.`);
       return;
     }
     state.exclusions[deckAlias] = new Set(ids);
@@ -291,7 +319,11 @@ function renderPicker() {
 }
 
 function selectDeck(alias) {
+  const prevAlias = state.slots[state.activeSlot];
   state.slots[state.activeSlot] = alias || null;
+  // Exclusions belong to the deck, not the slot: once a deck leaves its slot
+  // its exclusions are dropped rather than lingering invisibly in the export.
+  const dropped = pruneOrphanExclusions();
   state.activeCard = null;
   state.filterSource = null;
   state.filterAutomation = null;
@@ -304,6 +336,10 @@ function selectDeck(alias) {
   if (alias) {
     checkDeckForMissingCards(DECKS_DATA[alias], activeSlotDef().label);
     setMobileView("mid");
+  }
+  if (dropped) {
+    const prevName = (DECKS_DATA[prevAlias] && DECKS_DATA[prevAlias].name) || prevAlias;
+    showToast(`Cleared ${dropped} exclusion${dropped !== 1 ? "s" : ""} from "${prevName}"`);
   }
 }
 
@@ -634,7 +670,10 @@ function configuredCount() {
   return VISIBLE_SLOTS.filter(s => state.slots[s.key]).length;
 }
 function totalExclusions() {
-  return Object.values(state.exclusions).reduce((sum, set) => sum + set.size, 0);
+  const slotted = slottedDeckAliases();
+  return Object.entries(state.exclusions)
+    .filter(([alias]) => slotted.has(alias))
+    .reduce((sum, [, set]) => sum + set.size, 0);
 }
 
 function updateOutput() {
